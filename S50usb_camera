@@ -1,26 +1,110 @@
 #!/bin/sh
 #
-# USB Camera Support (ffmpeg-based, self-healing)
+# USB Camera Support (ffmpeg + python mjpeg server, self-healing, multi-client)
 #
 # Replaces the Creality Helper Script's stock mjpg_streamer-based
-# S50usb_camera, which depended on /usr/lib/mjpg-streamer/input_uvc.so.
-# That plugin is ABI-incompatible with the firmware's /usr/bin/mjpg_streamer
-# (undefined symbol: parse_resolution_opt) and the Entware feed on this
-# device has no mjpg-streamer packages to replace it with, so it never
-# actually streams.
+# S50usb_camera. History of why this exists (see /usr/data/S50usb_camera.broken.bak
+# and /usr/data/S50usb_camera.v1_singleclient.bak for the earlier attempts):
 #
-# This script uses ffmpeg (installed via opkg/Entware into /opt) to read
-# the camera and serve an HTTP multipart MJPEG stream directly, and runs
-# it under a small respawn loop so that if the USB camera resets/re-enumerates
-# to a different /dev/videoN mid-session (the original "works after reboot,
-# breaks after a while" symptom), it is automatically detected and the
-# stream is restarted against the current device node -- no reboot needed.
+#   v0 (stock Helper Script): used /usr/lib/mjpg-streamer/input_uvc.so, which
+#      is ABI-incompatible with this firmware's mjpg_streamer (undefined
+#      symbol: parse_resolution_opt) -- never actually streamed.
+#
+#   v1 (first fix): ffmpeg capturing straight into its own "-listen 1" HTTP
+#      MJPEG server. Works for exactly one client. A second viewer (page
+#      refresh, multiple dashboard widgets, etc.) causes connect/disconnect
+#      churn; every disconnect kills ffmpeg, which gets respawned and
+#      re-opens the camera, and whatever got queued is dumped in a fast
+#      "catch up" burst. Also let the UVC driver dictate capture rate
+#      (ignored our requested fps, ran at ~30fps), spiking CPU.
+#
+#   v2 (this version): two small, decoupled pieces instead of one fragile
+#      one-shot server:
+#        1. ffmpeg captures from the camera and CONTINUOUSLY OVERWRITES a
+#           single JPEG file at a hard-enforced low fps (via -vf fps=N),
+#           independent of whatever rate the camera driver actually hands
+#           back. There is only ever one frame on disk, so there is never
+#           a backlog to build up and burst-replay.
+#        2. A tiny Python HTTP server (mjpeg_server.py) serves that one
+#           file as a multipart/x-mixed-replace stream to any number of
+#           simultaneous clients, each in its own thread, at a fixed rate.
+#           (mjpg_streamer's own input_file.so was tried for this and
+#           found to never actually delete/consume files from the watched
+#           folder on this firmware build -- frames just piled up forever
+#           -- so a plain stock-plugin route wasn't viable either.)
+#
+#      Only the ffmpeg half ever touches the USB camera, and the watchdog
+#      guarantees at most one ffmpeg instance runs at a time. If the camera
+#      resets/re-enumerates to a new /dev/videoN, ffmpeg's read fails, the
+#      watchdog notices it exited, re-scans for the camera's current
+#      device node, and restarts -- no reboot required. The python server
+#      is independent of the camera device entirely and is left running;
+#      it will just keep re-reading the (briefly stale, then fresh again)
+#      frame file through any such restart, so viewers never get kicked.
+#
+#      v2.1 fix: ffmpeg can also get stuck WITHOUT exiting -- CPU usage
+#      stays high (it's "running"), but it stops actually writing new
+#      frames to $FRAME_FILE, so the stream silently freezes/goes stale.
+#      A pure "did the process exit" check never catches this. The
+#      capture loop now runs ffmpeg in the background and separately
+#      polls the frame file's mtime; if no fresh frame has been written
+#      for STALE_LIMIT seconds, it force-kills ffmpeg even though it
+#      looked alive, and restarts. The python server's per-connection
+#      socket timeout + max session length (see mjpeg_server.py) was
+#      also added after 34 leaked handler threads were found accumulating
+#      from abruptly-dropped test connections, which was the other cause
+#      of CPU/memory climbing over time.
+#
+#      v3/v4 fix: initial STARTUP_GRACE of 8s was too aggressive -- ffmpeg
+#      opening/negotiating the V4L2 device (especially shortly after a
+#      prior kill, or after a USB re-enumeration) can legitimately take
+#      well over 8s with zero warnings/errors printed. The watchdog was
+#      misreading these slow-but-healthy starts as "hung", killing a
+#      perfectly good ffmpeg process and forcing it to reopen the camera
+#      from scratch every few minutes. That restart churn is what was
+#      actually causing both the periodic freezes (camera stalls for
+#      several seconds during every unnecessary restart) and the elevated
+#      CPU (repeated V4L2 open/negotiate overhead stacking on top of
+#      normal capture). STARTUP_GRACE raised from 8s to 30s to give
+#      legitimate slow starts room to finish.
 
 FFMPEG=/opt/bin/ffmpeg
+PYTHON=/opt/bin/python3
+MJPEG_SERVER=/usr/data/mjpeg_server.py
+
 PORT=8080
 RES=640x480
-FPS=15
-PIDFILE=/var/run/usb_camera_watchdog.pid
+# This camera's V4L2 driver only exposes two discrete capture intervals:
+# 30fps or 5fps (checked via `v4l2-ctl --list-formats-ext`) -- nothing in
+# between. Previously we captured at the driver's default (effectively
+# 30fps) and only *discarded* unwanted frames afterwards via the `-vf
+# fps=N` filter below, but ffmpeg still had to do pixel-format conversion
+# work on every one of those 30 raw frames/sec even though 25 of them
+# were immediately thrown away -- that's what was actually burning ~65-70%
+# CPU just for ffmpeg alone. Requesting the camera's native 5fps interval
+# directly via -framerate means the driver itself only ever produces 5
+# frames/sec, so there's nothing wasteful left to discard. 5fps also
+# matches the known-good reference printer (~20% total CPU at 5fps).
+CAPTURE_FPS=5
+SERVE_FPS=5
+
+FRAME_DIR=/tmp/camera_frames
+FRAME_FILE=$FRAME_DIR/latest.jpg
+
+# how many seconds without a fresh frame before we consider ffmpeg
+# hung and kill it, even if the process still looks "alive"
+STALE_LIMIT=20
+STALE_POLL_INTERVAL=3
+# grace period after (re)launching ffmpeg before staleness checks start;
+# must be generous enough to cover both (a) the camera device still
+# finishing release from a *previous* kill (V4L2/UVC can briefly return
+# "Device or resource busy" right after a prior process is killed), and
+# (b) ffmpeg's own device-open/format-negotiation taking a while with no
+# errors printed -- seen taking >8s but well under 30s in practice
+STARTUP_GRACE=30
+
+WATCHDOG_PIDFILE=/var/run/usb_camera_watchdog.pid
+SERVER_PIDFILE=/var/run/usb_camera_server.pid
 LOGFILE=/tmp/usb_camera_watchdog.log
 MAXLOG=200
 
@@ -36,14 +120,26 @@ find_cam() {
 
 log() {
   echo "$(date '+%Y-%m-%d %H:%M:%S') $1" >> "$LOGFILE"
-  # keep the log small on this embedded box
   if [ "$(wc -l < "$LOGFILE" 2>/dev/null)" -gt "$MAXLOG" ]; then
     tail -n "$MAXLOG" "$LOGFILE" > "$LOGFILE.tmp" && mv "$LOGFILE.tmp" "$LOGFILE"
   fi
 }
 
-watchdog_loop() {
-  log "watchdog started"
+start_server() {
+  mkdir -p "$FRAME_DIR"
+  start-stop-daemon -S -b -m -p "$SERVER_PIDFILE" \
+    --exec "$PYTHON" -- "$MJPEG_SERVER" "$FRAME_FILE" "$PORT" "$SERVE_FPS" \
+    >> "$LOGFILE" 2>&1
+}
+
+stop_server() {
+  start-stop-daemon -K -p "$SERVER_PIDFILE" 2>/dev/null
+  rm -f "$SERVER_PIDFILE"
+  pkill -f "$PYTHON .*$MJPEG_SERVER" 2>/dev/null
+}
+
+capture_loop() {
+  log "capture watchdog started"
   while true; do
     DEV=""
     i=0
@@ -60,29 +156,90 @@ watchdog_loop() {
       continue
     fi
 
-    log "starting ffmpeg stream on $DEV (port $PORT, $RES @ ${FPS}fps)"
+    log "starting ffmpeg capture on $DEV -> $FRAME_FILE ($RES @ ${CAPTURE_FPS}fps)"
+    rm -f "$FRAME_FILE"
 
     "$FFMPEG" -nostdin -loglevel warning \
-      -f v4l2 -input_format yuyv422 -video_size "$RES" -framerate "$FPS" \
+      -f v4l2 -input_format yuyv422 -framerate "$CAPTURE_FPS" -video_size "$RES" \
       -i "$DEV" \
-      -f mpjpeg -q:v 5 -listen 1 "http://0.0.0.0:$PORT" >> "$LOGFILE" 2>&1
+      -vf "fps=$CAPTURE_FPS" -q:v 5 -update 1 -y -f image2 "$FRAME_FILE" \
+      >> "$LOGFILE" 2>&1 &
+    FFPID=$!
 
-    log "ffmpeg exited (camera likely dropped/re-enumerated or client disconnected), restarting in 2s"
-    sleep 2
+    # give ffmpeg a generous window to open the device and produce its
+    # first frame before we start judging staleness -- if a *previous*
+    # instance was just killed, the device can briefly still appear
+    # "busy" to the kernel, and jumping to kill-and-retry too fast just
+    # creates an EBUSY crash loop instead of letting it recover
+    GRACE_LEFT=$STARTUP_GRACE
+    HUNG=0
+    while [ "$GRACE_LEFT" -gt 0 ]; do
+      kill -0 "$FFPID" 2>/dev/null || break
+      [ -s "$FRAME_FILE" ] && break
+      sleep 1
+      GRACE_LEFT=$((GRACE_LEFT - 1))
+    done
+
+    if kill -0 "$FFPID" 2>/dev/null; then
+      while kill -0 "$FFPID" 2>/dev/null; do
+        if [ -s "$FRAME_FILE" ]; then
+          MTIME=$(date -r "$FRAME_FILE" +%s 2>/dev/null || echo 0)
+          NOW=$(date +%s)
+          AGE=$((NOW - MTIME))
+          if [ "$AGE" -gt "$STALE_LIMIT" ]; then
+            log "frame file stale for ${AGE}s, ffmpeg (pid $FFPID) looks alive but is hung"
+            HUNG=1
+            break
+          fi
+        else
+          log "no frame file ${STARTUP_GRACE}s after launch, treating ffmpeg (pid $FFPID) as hung"
+          HUNG=1
+          break
+        fi
+        sleep "$STALE_POLL_INTERVAL"
+      done
+    else
+      log "ffmpeg (pid $FFPID) already exited during startup (camera busy/missing?)"
+    fi
+
+    if [ "$HUNG" = "1" ]; then
+      # graceful first: let ffmpeg release its V4L2 buffers properly so
+      # the device isn't left wedged/busy for the next attempt
+      kill -TERM "$FFPID" 2>/dev/null
+      TERM_WAIT=0
+      while [ "$TERM_WAIT" -lt 3 ] && kill -0 "$FFPID" 2>/dev/null; do
+        sleep 1
+        TERM_WAIT=$((TERM_WAIT + 1))
+      done
+      kill -9 "$FFPID" 2>/dev/null
+    fi
+
+    wait "$FFPID" 2>/dev/null
+
+    log "ffmpeg capture exited, restarting in 4s"
+    # give the kernel/USB driver a moment to fully release the device
+    # before the next open attempt
+    sleep 4
   done
 }
 
 case "$1" in
   start)
-    echo "Starting USB Camera watchdog..."
-    start-stop-daemon -S -b -m -p "$PIDFILE" --exec /bin/sh -- "$0" run
+    echo "Starting USB Camera (capture watchdog + mjpeg server)..."
+    mkdir -p "$FRAME_DIR"
+    start_server
+    start-stop-daemon -S -b -m -p "$WATCHDOG_PIDFILE" --exec /bin/sh -- "$0" run
     ;;
   stop)
-    echo "Stopping USB Camera watchdog..."
-    start-stop-daemon -K -p "$PIDFILE" 2>/dev/null
-    rm -f "$PIDFILE"
-    # start-stop-daemon only kills the shell wrapper; make sure ffmpeg goes too
-    killall "$(basename "$FFMPEG")" 2>/dev/null
+    echo "Stopping USB Camera..."
+    start-stop-daemon -K -p "$WATCHDOG_PIDFILE" 2>/dev/null
+    rm -f "$WATCHDOG_PIDFILE"
+    # graceful first so the V4L2 device gets released cleanly, then
+    # force-kill anything still left after a short wait
+    killall -TERM "$(basename "$FFMPEG")" 2>/dev/null
+    sleep 1
+    killall -9 "$(basename "$FFMPEG")" 2>/dev/null
+    stop_server
     ;;
   restart)
     "$0" stop
@@ -90,15 +247,16 @@ case "$1" in
     "$0" start
     ;;
   status)
-    if [ -f "$PIDFILE" ] && [ -d "/proc/$(cat "$PIDFILE")" ]; then
-      echo "watchdog running (pid $(cat "$PIDFILE"))"
+    if [ -f "$WATCHDOG_PIDFILE" ] && [ -d "/proc/$(cat "$WATCHDOG_PIDFILE")" ]; then
+      echo "capture watchdog running (pid $(cat "$WATCHDOG_PIDFILE"))"
     else
-      echo "watchdog not running"
+      echo "capture watchdog not running"
     fi
-    pgrep -f "$(basename "$FFMPEG").*mpjpeg" >/dev/null 2>&1 && echo "ffmpeg stream active" || echo "ffmpeg stream not active"
+    pgrep -f "$(basename "$FFMPEG").*$FRAME_FILE" >/dev/null 2>&1 && echo "ffmpeg capture active" || echo "ffmpeg capture not active"
+    pgrep -f "$PYTHON .*$MJPEG_SERVER" >/dev/null 2>&1 && echo "mjpeg server active" || echo "mjpeg server not active"
     ;;
   run)
-    watchdog_loop
+    capture_loop
     ;;
   *)
     echo "Usage: $0 {start|stop|restart|status}"
