@@ -32,7 +32,15 @@ This fix replaces that service with:
      just a crashed one) by watching the output frame file's timestamp,
      and force-restarts it if no new frame has appeared in 20 seconds,
    - gracefully terminates `ffmpeg` (SIGTERM, then SIGKILL only if needed)
-     so the USB/V4L2 device is released cleanly between restarts.
+     so the USB/V4L2 device is released cleanly between restarts,
+   - detects a wedged **dwc2 USB host-controller channel** (a failure
+     mode below ffmpeg entirely, where the device node still exists and
+     opens fine but no video data can ever flow -- seen in `dmesg` as
+     `dwc2_hc_halt() Channel can't be halted`) and automatically resets
+     the controller itself via a sysfs unbind/bind cycle after 3
+     consecutive capture attempts each produce zero frames, instead of
+     looping forever on restarts that can never fix it. Can also be
+     triggered by hand: `/etc/init.d/S50usb_camera reset-usb`.
 
 ## Requirements
 
@@ -80,10 +88,15 @@ This fix replaces that service with:
 ## Usage
 
 ```sh
-/etc/init.d/S50usb_camera start    # start the watchdog + capture + server
-/etc/init.d/S50usb_camera stop     # stop everything, cleanly
-/etc/init.d/S50usb_camera restart  # stop then start (use this after editing config)
-/etc/init.d/S50usb_camera status   # check whether watchdog/ffmpeg/server are running
+/etc/init.d/S50usb_camera start     # start the watchdog + capture + server
+/etc/init.d/S50usb_camera stop      # stop everything, cleanly
+/etc/init.d/S50usb_camera restart   # stop then start (use this after editing config)
+/etc/init.d/S50usb_camera status    # check whether watchdog/ffmpeg/server are running
+/etc/init.d/S50usb_camera reset-usb # manually force a dwc2 USB controller reset
+                                     # (same recovery the watchdog applies automatically
+                                     # after 3 consecutive zero-frame capture attempts --
+                                     # useful if the feed is stuck and you don't want to
+                                     # wait for the automatic threshold)
 ```
 
 Since this is installed as an `S50*` init script, it also starts

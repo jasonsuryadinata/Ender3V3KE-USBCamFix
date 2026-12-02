@@ -67,6 +67,37 @@
 #      CPU (repeated V4L2 open/negotiate overhead stacking on top of
 #      normal capture). STARTUP_GRACE raised from 8s to 30s to give
 #      legitimate slow starts room to finish.
+#
+#      v5 fix: discovered a failure mode that kill+restart of ffmpeg can
+#      NEVER recover from on its own -- the dwc2 USB host-controller
+#      itself getting a hardware DMA/transfer channel permanently wedged
+#      (seen in `dmesg` as "dwc2_hc_halt() Channel can't be halted").
+#      When this happens, /dev/videoN still exists and cheap ioctls
+#      (open, VIDIOC_QUERYCAP) still succeed instantly, so find_cam()
+#      keeps finding the camera and ffmpeg keeps launching "successfully"
+#      -- but actual video streaming (VIDIOC_REQBUFS/STREAMON) blocks
+#      forever at the kernel level and never produces a single frame.
+#      The watchdog correctly notices "no frame file after
+#      STARTUP_GRACE" and kills+relaunches ffmpeg, but that's useless
+#      here: the wedge is below ffmpeg, in the USB controller hardware
+#      state, so every relaunch just hangs identically forever, in a
+#      loop that never self-resolves without a full reboot -- confirmed
+#      live on hardware: 13+ minutes of restart-every-33s before manual
+#      intervention was needed, and it had already happened twice before
+#      that. The fix is CONSEC_NO_FRAME tracking + a software controller
+#      reset: once NO_FRAME_RESET_THRESHOLD consecutive attempts each
+#      produce ZERO frames for the full STARTUP_GRACE window (not just
+#      going stale after working for a while -- that's a different,
+#      already-handled case), reset_usb_controller() does
+#      `echo <dwc2 platform device> > .../drivers/dwc2/unbind` then
+#      `bind`, forcing the kernel to fully tear down and re-probe the
+#      whole USB bus under that controller. This clears the wedge the
+#      same way a reboot would, without rebooting the printer. A plain
+#      device-level `authorized` toggle (deauthorize/reauthorize just
+#      the camera) was tried first and was NOT sufficient to clear this
+#      -- it only re-enumerates the device, not the controller's
+#      internal channel/DMA state -- so the full platform-driver
+#      unbind/bind is necessary.
 
 FFMPEG=/opt/bin/ffmpeg
 PYTHON=/opt/bin/python3
@@ -103,6 +134,15 @@ STALE_POLL_INTERVAL=3
 # errors printed -- seen taking >8s but well under 30s in practice
 STARTUP_GRACE=30
 
+# how many consecutive capture attempts can each produce ZERO frames
+# (i.e. hit the "no frame file" branch below, not the "went stale after
+# working fine for a while" branch -- those are different failures) before
+# the watchdog assumes this is a wedged dwc2 USB host-controller channel
+# (see reset_usb_controller()) rather than an ordinary transient, and
+# escalates to a controller-level reset instead of just killing and
+# relaunching ffmpeg again, which cannot fix a wedge below ffmpeg
+NO_FRAME_RESET_THRESHOLD=3
+
 WATCHDOG_PIDFILE=/var/run/usb_camera_watchdog.pid
 SERVER_PIDFILE=/var/run/usb_camera_server.pid
 LOGFILE=/tmp/usb_camera_watchdog.log
@@ -138,8 +178,57 @@ stop_server() {
   pkill -f "$PYTHON .*$MJPEG_SERVER" 2>/dev/null
 }
 
+# Recovers from a wedged dwc2 USB host-controller channel (see the v5
+# changelog note at the top of this file) by unbinding and rebinding the
+# controller's own platform device from sysfs. This forces the kernel to
+# fully tear down and re-probe the entire USB bus hanging off that
+# controller (the camera, and any hub it sits behind), which clears the
+# hardware-level wedge the same way a full reboot would -- a plain
+# per-device `authorized` deauthorize/reauthorize is NOT enough, it only
+# re-enumerates the device, not the controller's internal channel state.
+#
+# The platform device name (e.g. "13500000.otg_new") is discovered
+# dynamically rather than hardcoded, so this keeps working if a different
+# board revision/firmware exposes the controller under a different
+# address -- it's whatever is currently bound under
+# /sys/bus/platform/drivers/dwc2/.
+reset_usb_controller() {
+  DWC2_DRV=/sys/bus/platform/drivers/dwc2
+
+  if [ ! -d "$DWC2_DRV" ]; then
+    log "dwc2 driver sysfs path ($DWC2_DRV) not found, cannot auto-reset USB controller"
+    return 1
+  fi
+
+  DWC2_DEV=""
+  for entry in "$DWC2_DRV"/*; do
+    name=$(basename "$entry")
+    case "$name" in
+      bind|unbind|uevent|module) continue ;;
+    esac
+    if [ -L "$entry" ]; then
+      DWC2_DEV="$name"
+      break
+    fi
+  done
+
+  if [ -z "$DWC2_DEV" ]; then
+    log "could not identify a platform device bound to dwc2, cannot auto-reset USB controller"
+    return 1
+  fi
+
+  log "resetting dwc2 USB controller ($DWC2_DEV) to clear a possible wedged host-controller channel"
+  echo "$DWC2_DEV" > "$DWC2_DRV/unbind" 2>>"$LOGFILE"
+  sleep 2
+  echo "$DWC2_DEV" > "$DWC2_DRV/bind" 2>>"$LOGFILE"
+  sleep 3
+  log "dwc2 USB controller reset complete"
+  return 0
+}
+
 capture_loop() {
   log "capture watchdog started"
+  CONSEC_NO_FRAME=0
   while true; do
     DEV=""
     i=0
@@ -173,6 +262,7 @@ capture_loop() {
     # creates an EBUSY crash loop instead of letting it recover
     GRACE_LEFT=$STARTUP_GRACE
     HUNG=0
+    NO_FRAME_THIS_ATTEMPT=0
     while [ "$GRACE_LEFT" -gt 0 ]; do
       kill -0 "$FFPID" 2>/dev/null || break
       [ -s "$FRAME_FILE" ] && break
@@ -194,6 +284,7 @@ capture_loop() {
         else
           log "no frame file ${STARTUP_GRACE}s after launch, treating ffmpeg (pid $FFPID) as hung"
           HUNG=1
+          NO_FRAME_THIS_ATTEMPT=1
           break
         fi
         sleep "$STALE_POLL_INTERVAL"
@@ -215,6 +306,20 @@ capture_loop() {
     fi
 
     wait "$FFPID" 2>/dev/null
+
+    if [ "$NO_FRAME_THIS_ATTEMPT" = "1" ]; then
+      CONSEC_NO_FRAME=$((CONSEC_NO_FRAME + 1))
+      if [ "$CONSEC_NO_FRAME" -ge "$NO_FRAME_RESET_THRESHOLD" ]; then
+        log "camera produced zero frames on $CONSEC_NO_FRAME consecutive attempts -- escalating to a controller-level reset"
+        reset_usb_controller
+        CONSEC_NO_FRAME=0
+      fi
+    else
+      # a frame was produced at some point this attempt (even if it
+      # later went stale and got killed) -- that's not the wedged-
+      # controller signature, so don't count it towards the reset threshold
+      CONSEC_NO_FRAME=0
+    fi
 
     log "ffmpeg capture exited, restarting in 4s"
     # give the kernel/USB driver a moment to fully release the device
@@ -258,8 +363,16 @@ case "$1" in
   run)
     capture_loop
     ;;
+  reset-usb)
+    # manual escape hatch: force the same dwc2 controller-level reset the
+    # watchdog applies automatically after NO_FRAME_RESET_THRESHOLD
+    # consecutive zero-frame failures -- useful for testing, or for
+    # clearing a wedged channel by hand without waiting on the watchdog
+    echo "Forcing dwc2 USB controller reset..."
+    reset_usb_controller
+    ;;
   *)
-    echo "Usage: $0 {start|stop|restart|status}"
+    echo "Usage: $0 {start|stop|restart|status|reset-usb}"
     exit 1
     ;;
 esac
